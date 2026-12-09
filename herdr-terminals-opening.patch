@@ -1,0 +1,231 @@
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 0bcc60e..6dd80bd 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -149,6 +149,7 @@ struct ProgramPadding {
+ 
+ /// What the canvas closures need, shared outside the entity so prepaint can resize.
+ struct Grid {
++    reveal_grid: Option<((u16, u16), Instant)>,
+     padding: Option<ProgramPadding>,
+     vt: Vt,
+     core: Arc<Core>,
+@@ -388,6 +389,7 @@ impl TerminalView {
+             right_click_to_program: false,
+             sending: Vec::new(),
+             grid: Rc::new(RefCell::new(Grid {
++                reveal_grid: None,
+                 padding: None,
+                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
+                 core: core.clone(),
+@@ -770,6 +772,11 @@ impl TerminalView {
+         self.grid.borrow_mut().fit(cols, rows, cell, scale);
+     }
+ 
++    /// The pane clips a growing view while its program uses the final grid.
++    pub(crate) fn pin_grid_during_reveal(&self, size: Option<((u16, u16), Instant)>) {
++        self.grid.borrow_mut().reveal_grid = size;
++    }
++
+     pub fn on_screen_this_frame(&self) -> bool {
+         self.shown_in.get() == FRAME.load(Ordering::Relaxed)
+     }
+@@ -3316,8 +3323,9 @@ impl Render for TerminalView {
+             .child(
+                 canvas(
+                     move |bounds, window, _cx| {
+-                        let (cols, rows) = grid_size(bounds.size, cell);
+                         let mut grid = grid.borrow_mut();
++                        let (cols, rows) = grid.reveal_grid.filter(|(_, deadline)| Instant::now() < *deadline)
++                            .map_or_else(|| grid_size(bounds.size, cell), |(size, _)| size);
+                         grid.fit(cols, rows, cell, window.scale_factor());
+                         grid.frame_for_padding()
+                     },
+diff --git a/src/window.rs b/src/window.rs
+index 6ee39e0..e247621 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -8,6 +8,7 @@ use crate::hc::Core;
+ mod corners;
+ mod floats;
+ mod movable;
++mod motion;
+ mod pane_drag;
+ mod pane_size;
+ mod titlebar;
+@@ -489,6 +490,7 @@ pub struct AppWindow {
+     /// View placements and link enrollments already offered to a layout.
+     seen: BTreeSet<String>,
+     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
++    motion: motion::PaneMotion,
+     hidden_fit: pane_size::HiddenFit,
+     drag: Option<Drag>,
+     written_layout: String,
+@@ -625,6 +627,7 @@ impl AppWindow {
+             link_tasks: HashMap::new(),
+             seen,
+             bounds: Default::default(),
++            motion: Default::default(),
+             hidden_fit: Default::default(),
+             drag: None,
+             written_layout: String::new(),
+@@ -2698,7 +2701,7 @@ impl AppWindow {
+                         .then_some((addr, space, tab))
+                 }).collect::<Vec<_>>();
+                 if !verified.is_empty() {
+-                    this.adopt(verified);
++                    this.adopt(verified, window);
+                     this.sync(window, cx);
+                     this.flush_documents(false, window, cx);
+                 }
+@@ -2706,7 +2709,13 @@ impl AppWindow {
+         }).detach();
+     }
+ 
+-    fn adopt(&mut self, verified: Vec<Adoption>) {
++    fn adopt(&mut self, verified: Vec<Adoption>, window: &Window) {
++        let reveal = match (verified.as_slice(), self.model.active_tab()) {
++            ([(address, _, Some(tab))], Some(active)) if active.id == *tab => {
++                active.root.panes().last().map(|pane| (pane.id.clone(), address.clone()))
++            }
++            _ => None,
++        };
+         adopt_layouts(&mut self.model, verified, |addr| {
+             // Its live folder may not be read yet: the core's record has it.
+             let rec = self.live.get(addr);
+@@ -2716,6 +2725,11 @@ impl AppWindow {
+                 .or_else(|| rec.and_then(|r| r.get("foreground").and_then(|f| f.get("cwd")).or_else(|| r.get("cwd"))).and_then(Value::as_str).map(str::to_owned))
+                 .unwrap_or_else(|| mods::home().to_string_lossy().into_owned())
+         });
++        if let Some((before, address)) = reveal
++            && let Some(after) = self.model.pane_of(&address)
++        {
++            self.start_split_motion(&before, &after, window);
++        }
+     }
+ 
+     /// Reads each terminal's live folder, and its repo and branch for mods.
+@@ -2989,6 +3003,7 @@ impl AppWindow {
+             .and_then(|_| self.initial_size(&root, &new, window));
+         let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
+         self.model.split(&target, axis, &new, &addr);
++        self.start_split_motion(&target, &new, window);
+         Ok(json!({ "pane": new, "terminal": addr }))
+     }
+ 
+@@ -3148,6 +3163,7 @@ impl AppWindow {
+                         .or_else(|| self.model.tab(&tab).and_then(|t| t.root.panes().first().map(|p| p.id.clone())));
+                     if let Some(target) = destination {
+                         self.model.split(&target, axis, &pane, &address);
++                        self.start_split_motion(&target, &pane, window);
+                     } else {
+                         self.model.add_tab(&space, Tab::new(&tab, &name, &pane, &address));
+                     }
+@@ -5024,6 +5040,7 @@ impl AppWindow {
+                 el = if axis == Axis::Row { el.flex_row() } else { el.flex_col() };
+                 let shown: Vec<&Node> = children.iter().filter(|c| !c.hidden).collect();
+                 let gap = pane_size::gap(n, frame.map(|f| f.style));
++                let split = self.motion.shares(&shown);
+                 // Weights are shares of what the fixed-size siblings leave, so they always fill it.
+                 let total: f32 = shown
+                     .iter()
+@@ -5037,6 +5054,13 @@ impl AppWindow {
+                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
+                     let mut slot = div().relative().flex().min_w_0().min_h_0();
+                     slot = sized(slot, child, axis, total);
++                    if let Some((before, after, before_weight, after_weight)) = split {
++                        if child.id == before {
++                            slot.style().flex_grow = Some(before_weight / total);
++                        } else if child.id == after {
++                            slot.style().flex_grow = Some(after_weight / total);
++                        }
++                    }
+                     el = el.child(slot.child(self.render_node(child, focused, frame, scope, rendered_dividers, cx)));
+                 }
+                 el
+@@ -5075,6 +5099,7 @@ impl AppWindow {
+         match content {
+             Content::Terminal { .. } => match self.pane_term(&n.id) {
+                 Some(t) => {
++                    t.view.read(cx).pin_grid_during_reveal(self.motion.reveal_grid(&n.id));
+                     let id = n.id.clone();
+                     div()
+                         .size_full()
+@@ -6180,6 +6205,7 @@ impl Render for AppWindow {
+             self.sync_terminal_padding(cx);
+         }
+         let focused = self.focused_path(window, cx);
++        self.update_pane_motion(window, cx.reduce_motion());
+         let mut rendered_dividers = HashSet::new();
+         let background = c("background");
+         let scope = corners::Scope::root(self.chrome.window_blur, background);
+diff --git a/src/window/motion.rs b/src/window/motion.rs
+new file mode 100644
+index 0000000..875f542
+--- /dev/null
++++ b/src/window/motion.rs
+@@ -0,0 +1,64 @@
++//! Presentation-only split opening for the stock Terminals layout.
++
++use super::*;
++
++const SPLIT_TIME: Duration = Duration::from_millis(600);
++const LAYOUT: &str = "terminals";
++
++struct Split {
++    before: String,
++    after: String,
++    started: Instant,
++    grid: (u16, u16),
++}
++
++#[derive(Default)]
++pub(super) struct PaneMotion {
++    split: Option<Split>,
++}
++
++impl PaneMotion {
++    pub(super) fn shares(&self, children: &[&Node]) -> Option<(&str, &str, f32, f32)> {
++        let split = self.split.as_ref()?;
++        let pair = children.windows(2).find(|pair| pair[0].id == split.before && pair[1].id == split.after)?;
++        if pair.iter().any(|child| matches!(child.size, Some(Span::Px { .. }))) {
++            return None;
++        }
++        let before = pane_size::weight(pair[0]);
++        let after = pane_size::weight(pair[1]);
++        let fraction = (split.started.elapsed().as_secs_f32() / SPLIT_TIME.as_secs_f32()).clamp(0.0, 1.0);
++        let opening = after * (1.0 - (1.0 - fraction).powi(3));
++        Some((&split.before, &split.after, before + after - opening, opening))
++    }
++
++    pub(super) fn reveal_grid(&self, pane: &str) -> Option<((u16, u16), Instant)> {
++        let split = self.split.as_ref().filter(|split| split.after == pane)?;
++        Some((split.grid, split.started + SPLIT_TIME))
++    }
++}
++
++impl AppWindow {
++    pub(super) fn start_split_motion(&mut self, before: &str, after: &str, window: &Window) {
++        if self.layout_name != LAYOUT || !self.bounds.borrow().contains_key(before) {
++            return;
++        }
++        let Some(tab) = self.model.active_tab().filter(|tab| tab.zoomed.is_none() && tab.root.find(before).is_some()) else { return };
++        let Some(grid) = self.shown_size(tab, after, window) else { return };
++        self.motion.split = Some(Split { before: before.into(), after: after.into(), started: Instant::now(), grid });
++    }
++
++    pub(super) fn update_pane_motion(&mut self, window: &Window, reduce_motion: bool) {
++        if self.layout_name == LAYOUT && !reduce_motion && self.drag.is_none()
++            && let Some(split) = &self.motion.split
++            && split.started.elapsed() < SPLIT_TIME
++            && self.model.active_tab().is_some_and(|tab| {
++                let shown = tab.shown();
++                shown.find(&split.before).is_some() && shown.find(&split.after).is_some()
++            })
++        {
++            window.request_animation_frame();
++        } else {
++            self.motion.split = None;
++        }
++    }
++}
